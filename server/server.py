@@ -62,6 +62,15 @@ HOLD_PERIODS = 2              # Must hold for 2 consecutive periods (2 min)
 RSSI_THRESHOLD_STRONG = -65   # Definitely here
 RSSI_THRESHOLD_WEAK = -80     # Passing through / gone
 
+# Receivers that log a presence row on EVERY report (not just on a location
+# change). Comma-separated receiver MACs. Used for the UV Rotary line readers,
+# which report every 3 min. Empty = original transition-only behavior.
+PERIODIC_LOG_RECEIVERS = {
+    m.strip().upper()
+    for m in os.environ.get("PERIODIC_LOG_RECEIVERS", "").split(",")
+    if m.strip()
+}
+
 # Receiver health
 RECEIVER_TIMEOUT_SECONDS = 600  # 10 min with no data = offline
 
@@ -170,6 +179,28 @@ class LocationEngine:
             candidate_key = station["id"] if station else strongest_mac.upper()
 
             current_key = self.current_locations.get(employee_id)
+
+            if strongest_mac.upper() in PERIODIC_LOG_RECEIVERS:
+                # Periodic reader: one row per report, no hold period. Same row
+                # shape as a transition (close open row, insert a new one).
+                # Only broadcast an arrival when the location actually changed.
+                periodic = {
+                    "location_key": candidate_key,
+                    "receiver_mac": strongest_mac.upper(),
+                    "station": station,
+                    "employee": emp,
+                    "count": 1,
+                }
+                self.candidates.pop(employee_id, None)
+                try:
+                    await self._log_transition(
+                        periodic, current_key,
+                        broadcast=(candidate_key != current_key),
+                    )
+                except Exception as exc:
+                    print(f"[Engine] periodic write failed for {emp['name']}: {exc}")
+                continue
+
             if candidate_key == current_key:
                 # Signal confirms current location — clear any prior candidate
                 self.candidates.pop(employee_id, None)
@@ -203,7 +234,7 @@ class LocationEngine:
 
         print(f"[Engine] Processed window — {len(buffer)} tag(s) seen")
 
-    async def _log_transition(self, cand, old_key):
+    async def _log_transition(self, cand, old_key, broadcast=True):
         """Persist a confirmed location transition to Supabase.
 
         One transaction:
@@ -255,7 +286,7 @@ class LocationEngine:
         # --- Step 5: Realtime arrival broadcast (fire-and-forget) --------
         # Only broadcast when a station resolves. Orphan-receiver rows are
         # durable in location_log, but there's no display to notify yet.
-        if station is not None:
+        if station is not None and broadcast:
             asyncio.create_task(
                 _broadcast_arrival(station["id"], emp, ts)
             )
