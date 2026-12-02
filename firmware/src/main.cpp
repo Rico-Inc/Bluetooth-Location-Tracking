@@ -46,7 +46,13 @@ const char* TAG_MAC_PREFIX = "DC0D30";
 
 // Scan timing
 const int SCAN_DURATION_SEC  = 5;
+// Default 15 s. A PlatformIO env can override per-unit, e.g. the uvrotary env
+// sets -DREPORT_INTERVAL_MS_OVERRIDE=180000 (3 min).
+#ifdef REPORT_INTERVAL_MS_OVERRIDE
+const int REPORT_INTERVAL_MS = REPORT_INTERVAL_MS_OVERRIDE;
+#else
 const int REPORT_INTERVAL_MS = 15000;
+#endif
 
 // NTP for timestamps
 const char* NTP_SERVER = "pool.ntp.org";
