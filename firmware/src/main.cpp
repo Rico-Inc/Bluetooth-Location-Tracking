@@ -54,6 +54,17 @@ const int REPORT_INTERVAL_MS = REPORT_INTERVAL_MS_OVERRIDE;
 const int REPORT_INTERVAL_MS = 15000;
 #endif
 
+// Arrival reports (opt-in per env with -DARRIVAL_REPORT=1; the uvrotary env
+// sets it). A slow-reporting unit otherwise takes up to REPORT_INTERVAL_MS to
+// notice someone walking up. With this on, a tag that comes within
+// ARRIVAL_RSSI_DBM and wasn't that close in the last ARRIVAL_FORGET_MS
+// triggers a report right away; the scheduled report remains the heartbeat.
+#ifdef ARRIVAL_REPORT
+const int ARRIVAL_RSSI_DBM = -70;                 // at the station; weaker = passers-by
+const unsigned long ARRIVAL_FORGET_MS  = 120000;  // gone this long = a new arrival
+const unsigned long ARRIVAL_MIN_GAP_MS = 15000;   // never report faster than this
+#endif
+
 // NTP for timestamps
 const char* NTP_SERVER = "pool.ntp.org";
 const long  GMT_OFFSET = 0;
@@ -83,6 +94,18 @@ char receiverMac[18] = "";
 char mqttClientId[32] = "";
 
 unsigned long lastReportTime = 0;
+
+#ifdef ARRIVAL_REPORT
+// Tags seen at arrival strength, and when. Survives clearReadings() so a
+// person standing at the station doesn't count as arriving every report.
+struct NearTag {
+    char mac[18];
+    unsigned long lastNear;
+};
+NearTag nearTags[MAX_TAGS];
+int nearCount = 0;
+volatile bool arrivalPending = false;
+#endif
 
 
 // ─────────────────────────────────────────────
@@ -114,9 +137,53 @@ bool matchesPrefix(const char* mac) {
     return strncmp(cleanMac, TAG_MAC_PREFIX, strlen(TAG_MAC_PREFIX)) == 0;
 }
 
+#ifdef ARRIVAL_REPORT
+// Record a reading at arrival strength. Returns true (and flags a report)
+// when this tag wasn't that close within ARRIVAL_FORGET_MS.
+bool noteNear(const char* mac) {
+    unsigned long now = millis();
+    for (int i = 0; i < nearCount; i++) {
+        if (strcmp(nearTags[i].mac, mac) == 0) {
+            bool isNew = now - nearTags[i].lastNear > ARRIVAL_FORGET_MS;
+            nearTags[i].lastNear = now;
+            if (isNew) arrivalPending = true;
+            return isNew;
+        }
+    }
+    int slot = nearCount;
+    if (nearCount < MAX_TAGS) {
+        nearCount++;
+    } else {
+        slot = 0;  // full: reuse the entry that has been away longest
+        for (int i = 1; i < MAX_TAGS; i++) {
+            if (nearTags[i].lastNear < nearTags[slot].lastNear) slot = i;
+        }
+    }
+    strncpy(nearTags[slot].mac, mac, 17);
+    nearTags[slot].mac[17] = '\0';
+    nearTags[slot].lastNear = now;
+    arrivalPending = true;
+    return true;
+}
+#endif
+
 void addReading(const char* mac, int rssi) {
+    bool arrived = false;
+#ifdef ARRIVAL_REPORT
+    if (rssi >= ARRIVAL_RSSI_DBM) arrived = noteNear(mac);
+#endif
+
     for (int i = 0; i < tagCount; i++) {
         if (strcmp(tagReadings[i].mac, mac) == 0) {
+            if (arrived) {
+                // Start this tag's average over from the arrival, so readings
+                // from before the person walked up don't drag it below the
+                // server's cut-off in the report that announces them.
+                tagReadings[i].rssi = rssi;
+                tagReadings[i].rssiSum = rssi;
+                tagReadings[i].count = 1;
+                return;
+            }
             tagReadings[i].rssiSum += rssi;
             tagReadings[i].count++;
             if (rssi > tagReadings[i].rssi) {
@@ -158,7 +225,10 @@ String getTimestamp() {
 
 class ScanCallbacks : public NimBLEAdvertisedDeviceCallbacks {
     void onResult(NimBLEAdvertisedDevice* device) {
-        const char* mac = device->getAddress().toString().c_str();
+        // Keep the string alive: c_str() of the temporary dangles (17 chars
+        // is past the small-string buffer, so it's freed heap memory).
+        std::string addr = device->getAddress().toString();
+        const char* mac = addr.c_str();
         int rssi = device->getRSSI();
 
         if (matchesPrefix(mac)) {
@@ -316,7 +386,14 @@ void loop() {
 
     // === PHASE 2: REPORT READINGS ===
     unsigned long now = millis();
-    if (now - lastReportTime >= REPORT_INTERVAL_MS || lastReportTime == 0) {
+    bool reportDue = now - lastReportTime >= REPORT_INTERVAL_MS || lastReportTime == 0;
+#ifdef ARRIVAL_REPORT
+    if (!reportDue && arrivalPending && now - lastReportTime >= ARRIVAL_MIN_GAP_MS) {
+        Serial.println("[BLE] Tag arrived — reporting now");
+        reportDue = true;
+    }
+#endif
+    if (reportDue) {
 
         // Stop BLE scan to free radio
         NimBLEDevice::getScan()->stop();
@@ -342,6 +419,9 @@ void loop() {
 
         clearReadings();
         lastReportTime = now;
+#ifdef ARRIVAL_REPORT
+        arrivalPending = false;
+#endif
     }
 
     delay(500);

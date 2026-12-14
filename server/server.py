@@ -12,6 +12,9 @@ Env vars required at boot (mid-migration; SQLite path is still present):
   SUPABASE_DB_URL             — full pooler DSN override; if set, used verbatim
 
   MQTT_BROKER                 — default "localhost"
+  PERIODIC_LOG_RECEIVERS      — receiver MACs that log a row on every report
+  ABSENCE_TIMEOUT_MINUTES     — close a stay after this long unheard, default 10
+                                (0 = never; rows then close only on the next move)
 
 Populate these from Azure Key Vault (`ricoincbikeyvault`) via start-server.bat
 or an equivalent shell wrapper. Never commit values to disk.
@@ -70,6 +73,12 @@ PERIODIC_LOG_RECEIVERS = {
     for m in os.environ.get("PERIODIC_LOG_RECEIVERS", "").split(",")
     if m.strip()
 }
+
+# Close an open stay when the person hasn't been heard at that location for
+# this long (someone who went home would otherwise show as present forever).
+# Must comfortably exceed the slowest receiver's report interval (UV Rotary:
+# 3 min) plus a window, so a single missed report doesn't end a stay.
+ABSENCE_TIMEOUT_SECONDS = float(os.environ.get("ABSENCE_TIMEOUT_MINUTES", "10")) * 60
 
 # Receiver health
 RECEIVER_TIMEOUT_SECONDS = 600  # 10 min with no data = offline
@@ -137,6 +146,10 @@ class LocationEngine:
         # {employee_id: {"location_key", "receiver_mac", "station", "employee", "count"}}
         self.candidates: dict[str, dict] = {}
 
+        # {employee_id: datetime} — last time the person was heard at their
+        # current location. Drives the absence timeout.
+        self.last_heard: dict[str, datetime] = {}
+
         # Receiver health: {receiver_mac: last_seen_timestamp}
         self.receiver_health = {}
         # WiFi signal strength: {receiver_mac: rssi}
@@ -155,9 +168,14 @@ class LocationEngine:
             buffer = dict(self.readings_buffer)
             self.readings_buffer = defaultdict(lambda: defaultdict(list))
 
-        if not buffer:
-            return
+        if buffer:
+            await self._process_buffer(buffer)
+        # Runs every window, readings or not: an empty window is exactly when
+        # people who left need closing.
+        await self._close_absent()
 
+    async def _process_buffer(self, buffer):
+        now = datetime.now(timezone.utc)
         for tag_id, receivers in buffer.items():
             emp = resolve_employee(tag_id)
             if emp is None:
@@ -204,6 +222,7 @@ class LocationEngine:
             if candidate_key == current_key:
                 # Signal confirms current location — clear any prior candidate
                 self.candidates.pop(employee_id, None)
+                self.last_heard[employee_id] = now
                 continue
 
             # Track candidate for hold period
@@ -233,6 +252,45 @@ class LocationEngine:
                     print(f"[Engine] transition write failed for {confirmed['employee']['name']}: {exc}")
 
         print(f"[Engine] Processed window — {len(buffer)} tag(s) seen")
+
+    async def _close_absent(self):
+        """Close open stays for people not heard at them in ABSENCE_TIMEOUT.
+
+        timestamp_out is the last time they were heard there, not now, so the
+        timeout itself doesn't count as time at the station. A failed write
+        leaves the person in place and is retried next window.
+        """
+        if ABSENCE_TIMEOUT_SECONDS <= 0 or pg_pool is None:
+            return
+        now = datetime.now(timezone.utc)
+        for employee_id, location_key in list(self.current_locations.items()):
+            heard = self.last_heard.get(employee_id)
+            if heard is None:
+                # Not tracked yet (shouldn't happen) — start the clock now.
+                self.last_heard[employee_id] = now
+                continue
+            if (now - heard).total_seconds() < ABSENCE_TIMEOUT_SECONDS:
+                continue
+            try:
+                async with pg_pool.acquire() as conn:
+                    await conn.execute(
+                        "UPDATE location_log SET timestamp_out = $1 "
+                        "WHERE employee_id = $2 AND timestamp_out IS NULL "
+                        "AND timestamp_in <= $1",
+                        heard, employee_id,
+                    )
+            except Exception as exc:
+                print(f"[Engine] absence close failed for {employee_id[:8]}...: {exc}")
+                continue
+            # Only drop the entry if no new stay was written meanwhile.
+            if self.current_locations.get(employee_id) == location_key:
+                self.current_locations.pop(employee_id, None)
+                self.last_heard.pop(employee_id, None)
+            mins = (now - heard).total_seconds() / 60
+            print(
+                f"[Engine] {employee_id[:8]}... left {location_key} — not heard "
+                f"for {mins:.0f} min; stay closed at {heard:%H:%M:%S}Z"
+            )
 
     async def _log_transition(self, cand, old_key, broadcast=True):
         """Persist a confirmed location transition to Supabase.
@@ -274,6 +332,7 @@ class LocationEngine:
                 )
 
         self.current_locations[emp["id"]] = cand["location_key"]
+        self.last_heard[emp["id"]] = ts
         where = (
             f"station #{station['id']} ({station['name']!r})"
             if station else f"orphan receiver {receiver_mac}"
@@ -663,9 +722,13 @@ async def startup():
             "SELECT employee_id, location_id, receiver_mac "
             "FROM location_log WHERE timestamp_out IS NULL"
         )
+    boot = datetime.now(timezone.utc)
     for row in open_rows:
         key = row["location_id"] if row["location_id"] is not None else row["receiver_mac"]
         engine.current_locations[str(row["employee_id"])] = key
+        # When they were last heard isn't stored; give them one full absence
+        # timeout from boot to be heard again before their stay is closed.
+        engine.last_heard[str(row["employee_id"])] = boot
     if open_rows:
         print(f"[Engine] Rehydrated {len(open_rows)} open location(s) from Supabase")
 
