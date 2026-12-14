@@ -80,6 +80,11 @@ PERIODIC_LOG_RECEIVERS = {
 # 3 min) plus a window, so a single missed report doesn't end a stay.
 ABSENCE_TIMEOUT_SECONDS = float(os.environ.get("ABSENCE_TIMEOUT_MINUTES", "10")) * 60
 
+# How long a periodic receiver's last report stays in play in the windows
+# between its reports. Its scheduled report is every 3 min; 3.5 min covers
+# that with slack without holding someone who left for much longer.
+PERIODIC_CARRY_SECONDS = 210
+
 # Receiver health
 RECEIVER_TIMEOUT_SECONDS = 600  # 10 min with no data = offline
 
@@ -150,11 +155,28 @@ class LocationEngine:
         # current location. Drives the absence timeout.
         self.last_heard: dict[str, datetime] = {}
 
+        # {receiver_mac: (received_at, {tag_id: rssi})} — latest full report
+        # from each PERIODIC_LOG_RECEIVERS unit, carried into the windows
+        # between its reports (see PERIODIC_CARRY_SECONDS).
+        self.periodic_reports: dict[str, tuple] = {}
+
         # Receiver health: {receiver_mac: last_seen_timestamp}
         self.receiver_health = {}
         # WiFi signal strength: {receiver_mac: rssi}
         self.receiver_wifi_rssi = {}
         self.lock = threading.Lock()
+
+    def note_periodic_report(self, receiver_mac, readings):
+        """Remember a slow (periodic) receiver's latest report in full.
+
+        Each report replaces the last one, so a tag missing from it is gone
+        from that receiver at once. Called from the MQTT thread.
+        """
+        with self.lock:
+            self.periodic_reports[receiver_mac.upper()] = (
+                datetime.now(timezone.utc),
+                {r["tag_id"]: r["rssi"] for r in readings},
+            )
 
     def add_reading(self, receiver_mac, tag_id, rssi, timestamp):
         """Buffer an incoming RSSI reading (called from the MQTT thread)."""
@@ -176,6 +198,11 @@ class LocationEngine:
 
     async def _process_buffer(self, buffer):
         now = datetime.now(timezone.utc)
+        with self.lock:
+            recent_periodic = {
+                mac: tags for mac, (at, tags) in self.periodic_reports.items()
+                if (now - at).total_seconds() <= PERIODIC_CARRY_SECONDS
+            }
         for tag_id, receivers in buffer.items():
             emp = resolve_employee(tag_id)
             if emp is None:
@@ -184,6 +211,16 @@ class LocationEngine:
 
             # Average RSSI per receiver, pick strongest (closest to 0)
             avg_rssi = {mac: sum(rl) / len(rl) for mac, rl in receivers.items()}
+
+            # A periodic receiver is silent in most windows. Carry its last
+            # report forward so a faster receiver hearing the tag faintly in
+            # the gaps can't win just because the close one isn't talking.
+            carried = set()
+            for mac, tags in recent_periodic.items():
+                if tag_id in tags and mac not in {m.upper() for m in avg_rssi}:
+                    avg_rssi[mac] = tags[tag_id]
+                    carried.add(mac)
+
             strongest_mac = max(avg_rssi, key=avg_rssi.get)
             strongest_rssi = avg_rssi[strongest_mac]
 
@@ -197,6 +234,13 @@ class LocationEngine:
             candidate_key = station["id"] if station else strongest_mac.upper()
 
             current_key = self.current_locations.get(employee_id)
+
+            if strongest_mac in carried:
+                # Still nearest the slow reader as of its last report: no move
+                # and no row (rows come from its actual reports), and no
+                # last_heard refresh — only real reports count as hearing.
+                self.candidates.pop(employee_id, None)
+                continue
 
             if strongest_mac.upper() in PERIODIC_LOG_RECEIVERS:
                 # Periodic reader: one row per report, no hold period. Same row
@@ -647,6 +691,8 @@ def on_mqtt_message(client, userdata, msg):
         # in Supabase location_log.
         for r in data["readings"]:
             engine.add_reading(receiver_mac, r["tag_id"], r["rssi"], timestamp)
+        if receiver_mac.upper() in PERIODIC_LOG_RECEIVERS:
+            engine.note_periodic_report(receiver_mac, data["readings"])
 
     except Exception as e:
         print(f"[MQTT] Error processing message: {e}")
