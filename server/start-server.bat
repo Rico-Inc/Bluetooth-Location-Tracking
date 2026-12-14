@@ -44,6 +44,8 @@ if not defined SUPABASE_DB_PASSWORD (
 )
 
 if not defined MQTT_BROKER set MQTT_BROKER=localhost
+REM Readers that log a row every report (UV Rotary 1 = 3 min cadence)
+if not defined PERIODIC_LOG_RECEIVERS set PERIODIC_LOG_RECEIVERS=E4:65:B8:74:31:4C
 
 echo [Launcher] SUPABASE_URL = %SUPABASE_URL%
 echo [Launcher] MQTT_BROKER  = %MQTT_BROKER%

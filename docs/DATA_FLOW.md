@@ -65,6 +65,16 @@ Three repos touch this system:
   1. Stops the scan to free the radio, ensures WiFi + MQTT are connected.
   2. Averages RSSI per tag (`rssiSum / count`) in `publishReadings()`.
   3. Publishes one JSON message to MQTT topic **`ble/readings`**.
+- **UV Rotary receivers** are flashed with the `uvrotary` PlatformIO env:
+  - The scheduled report comes every **3 minutes** instead.
+  - **Arrival reports** (`ARRIVAL_REPORT`): when a tag comes within -70 dBm
+    and wasn't that close in the last 2 minutes, the receiver reports at once
+    (at most every 15 s). That tag's average restarts at the arrival, so
+    earlier far-away readings don't pull it under the server's -80 cut-off.
+    Someone walking up shows in about a minute instead of up to four.
+  - Receivers only publish: nothing can ask one to scan or report.
+  - A plain `pio run` builds only the standard receiver. Flash a UV unit with
+    `pio run -e uvrotary -t upload --upload-port COMx`.
 - The receiver identifies itself by its own WiFi MAC (`receiverMac`), captured at boot via `getReceiverMac()`. **This MAC is the join key to a production station.**
 - Payload shape:
 
@@ -144,6 +154,17 @@ people don't flip-flop between adjacent receivers. A background thread
    - Compare against the employee's current confirmed location (see key rule below). If unchanged → no change.
    - Otherwise track it in `candidates`, incrementing a `count` each consecutive window it persists.
    - Once `count >= HOLD_PERIODS` (2 windows ≈ 2 min), **confirm** the move via `_log_transition()`.
+   - Receivers in `PERIODIC_LOG_RECEIVERS` (the UV Rotary units) skip the hold:
+     every window they win writes a row (close the open one, insert a new one).
+3. **Absence close**, every window, including windows with no readings:
+   - Anyone whose current location hasn't been confirmed for
+     `ABSENCE_TIMEOUT_MINUTES` (default 10) gets their open row closed.
+   - `timestamp_out` = the last time they were heard there.
+   - They drop out of `current_locations`.
+   - Without this, someone who went home would show as present until their
+     next move.
+   - 10 minutes tolerates one missed 3-minute UV report.
+   - `0` turns it off.
 
 > **Orphan-safe engine key.** `candidates` and `current_locations` are keyed by
 > `platform_users.id` (a UUID). The **value** they track is the resolved
@@ -165,6 +186,8 @@ Key tunables (top of `server.py`, unchanged from the SQLite design):
 | `RSSI_THRESHOLD_STRONG` | -65 | "Definitely here" (reference) |
 | `RSSI_THRESHOLD_WEAK` | -80 | Below this = ignore |
 | `RECEIVER_TIMEOUT_SECONDS` | 600 | No data for 10 min = receiver offline |
+| `ABSENCE_TIMEOUT_MINUTES` (env) | 10 | Not heard at their location this long = stay closed |
+| `PERIODIC_LOG_RECEIVERS` (env) | UV Rotary 1 | Receivers that log a row on every winning window, no hold |
 
 Latency budget: a confirmed transition lands ~2 min (p95) after the person
 actually moves. That's acceptable for this use case.
@@ -182,6 +205,8 @@ Realtime retries can't leave two open rows for the same person:
 
 So an employee always has at most one open (`timestamp_out IS NULL`) row = where
 they are right now. Closed rows form their history with computable durations.
+A row also closes, with no new row opened, when the person goes unheard past
+the absence timeout (Stage 4, step 3).
 
 **Snapshot columns are the durability strategy.** Every insert copies, onto the
 row itself:
